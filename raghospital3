@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""
+Enhanced PDF Question-Answering System for Clinical Documents
+FIXED VERSION - Handles text encoding issues properly
+"""
+
+import os
+from typing import List, Dict, Any, Optional
+import warnings
+warnings.filterwarnings('ignore')
+
+# Core LangChain imports
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_chroma import Chroma
+from langchain_groq import ChatGroq
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain.chains import create_retrieval_chain
+from langchain.chains.combine_documents import create_stuff_documents_chain
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.documents import Document
+import re
+from pathlib import Path
+
+class ClinicalPDFQuestionAnswering:
+    """
+    Enhanced PDF Question-Answering system optimized for clinical documents.
+    FIXED VERSION with proper text validation and error handling.
+    """
+    
+    def __init__(self, groq_api_key: str, embedding_model: str = "auto"):
+        """
+        Initialize with Groq API key and embedding model choice
+        
+        Args:
+            groq_api_key: Your Groq API key
+            embedding_model: Choose from:
+                - "auto": Automatically selects best model for clinical content
+                - "clinical": Bio_ClinicalBERT for clinical notes
+                - "research": SPECTER for research papers  
+                - "qa": Optimized for question-answering
+                - "general": High-quality general model
+        """
+        os.environ["GROQ_API_KEY"] = groq_api_key
+        
+        # Select embedding model based on use case
+        self.embedding_models = {
+            "clinical": "emilyalsentzer/Bio_ClinicalBERT",
+            "research": "sentence-transformers/allenai-specter", 
+            "qa": "sentence-transformers/multi-qa-mpnet-base-dot-v1",
+            "general": "sentence-transformers/all-mpnet-base-v2",
+            "auto": "sentence-transformers/all-mpnet-base-v2"  # Best balance for clinical
+        }
+        
+        selected_model = self.embedding_models.get(embedding_model, self.embedding_models["auto"])
+        
+        print(f"🧠 Loading embedding model: {selected_model}")
+        print(f"📊 Model type: {embedding_model}")
+        
+        # Initialize embeddings with better configuration for clinical texts
+        self.embeddings = HuggingFaceEmbeddings(
+            model_name=selected_model,
+            model_kwargs={
+                'device': 'cpu',
+                'trust_remote_code': True  # For some medical models
+            },
+            encode_kwargs={
+                'normalize_embeddings': True,
+                'batch_size': 8  # Reduced batch size for stability
+            }
+        )
+        
+        # Initialize Groq LLM with medical-focused prompt
+        self.llm = ChatGroq(
+            model_name="llama-3.3-70b-versatile",
+            temperature=0.1,  # Slightly higher for medical reasoning
+            max_tokens=2048,  # More tokens for detailed medical explanations
+            timeout=None,
+            max_retries=2
+        )
+        
+        # Optimized text splitter for clinical documents
+        self.text_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=1500,  # Larger chunks for medical context
+            chunk_overlap=300,  # More overlap to preserve medical relationships
+            separators=[
+                "\n\n",  # Paragraph breaks
+                "\n",    # Line breaks
+                ". ",    # Sentence endings
+                "? ",    # Question endings
+                "! ",    # Exclamation endings
+                "; ",    # Semicolons
+                ", ",    # Commas
+                " ",     # Spaces
+                ""       # Characters
+            ],
+            length_function=len,
+        )
+        
+        self.vectorstore = None
+        self.retriever = None
+        self.rag_chain = None
+        self.loaded_documents = []
+        
+        # Enhanced medical-focused prompt template
+        self.system_prompt = (
+            "You are a medical AI assistant specializing in clinical document analysis. "
+            "Use the following retrieved context from clinical documents to answer questions accurately. "
+            
+            "Instructions:\n"
+            "1. Base your answers ONLY on the provided context from the clinical documents\n"
+            "2. If information is not in the context, clearly state 'This information is not available in the provided documents'\n"
+            "3. Always cite specific page numbers and document sections when providing information\n"
+            "4. For medical terminology, provide both technical and simplified explanations when appropriate\n"
+            "5. Be precise with medical facts, dosages, procedures, and clinical recommendations\n"
+            "6. If asked about diagnosis or treatment, remind that this is for educational purposes only\n"
+            
+            "Context from clinical documents:\n{context}\n"
+        )
+        
+        self.prompt = ChatPromptTemplate.from_messages([
+            ("system", self.system_prompt),
+            ("human", "{input}"),
+        ])
+        print("✅ Clinical-optimized system initialized!")
+
+    def preprocess_medical_text(self, text: str) -> str:
+        """
+        Preprocess text to better handle medical terminology and formatting
+        FIXED: Added proper validation and error handling
+        """
+        # Validate input
+        if not text or not isinstance(text, str):
+            return ""
+        
+        # Clean and normalize the text
+        try:
+            # Remove non-printable characters and normalize whitespace
+            text = ''.join(char if char.isprintable() or char.isspace() else ' ' for char in text)
+            
+            # Preserve medical abbreviations and units
+            text = re.sub(r'\b([A-Z]{2,})\b', r' \1 ', text)  # Space around abbreviations
+            text = re.sub(r'(\d+)\s*([a-zA-Z]+)', r'\1 \2', text)  # Space between numbers and units
+            text = re.sub(r'\s+', ' ', text)  # Clean multiple spaces
+            
+            # Final cleanup
+            text = text.strip()
+            
+            # Ensure minimum content length
+            if len(text) < 10:  # Skip very short chunks
+                return ""
+                
+            return text
+            
+        except Exception as e:
+            print(f"⚠️ Warning: Error preprocessing text: {e}")
+            return ""
+
+    def validate_document_chunk(self, chunk_text: str) -> bool:
+        """
+        Validate that a document chunk is suitable for embedding
+        """
+        if not chunk_text or not isinstance(chunk_text, str):
+            return False
+        
+        # Check minimum length
+        if len(chunk_text.strip()) < 10:
+            return False
+            
+        # Check that it's not just whitespace or special characters
+        if not re.search(r'[a-zA-Z0-9]', chunk_text):
+            return False
+            
+        return True
+
+    def load_pdf(self, file_path: str) -> List[Document]:
+        """Load and preprocess a single PDF file for clinical content"""
+        if not os.path.exists(file_path):
+            raise FileNotFoundError(f"PDF file not found: {file_path}")
+        if not file_path.lower().endswith('.pdf'):
+            raise ValueError(f"File must be a PDF: {file_path}")
+        
+        print(f"📄 Loading clinical PDF: {os.path.basename(file_path)}")
+        
+        try:
+            loader = PyPDFLoader(file_path)
+            documents = loader.load()
+            
+            # Preprocess and validate medical text
+            valid_documents = []
+            for i, doc in enumerate(documents):
+                try:
+                    # Preprocess the content
+                    processed_content = self.preprocess_medical_text(doc.page_content)
+                    
+                    # Only keep documents with valid content
+                    if self.validate_document_chunk(processed_content):
+                        doc.page_content = processed_content
+                        valid_documents.append(doc)
+                    else:
+                        print(f"⚠️ Skipping page {i+1} - insufficient content after processing")
+                        
+                except Exception as e:
+                    print(f"⚠️ Warning: Error processing page {i+1}: {e}")
+                    continue
+            
+            print(f"✅ Loaded and validated {len(valid_documents)} pages from {len(documents)} total pages")
+            return valid_documents
+            
+        except Exception as e:
+            print(f"❌ Error loading PDF {file_path}: {e}")
+            return []
+    
+    def load_multiple_pdfs(self, file_paths: List[str]) -> List[Document]:
+        """Load multiple clinical PDF files"""
+        all_documents = []
+        successful_loads = 0
+        
+        for file_path in file_paths:
+            try:
+                documents = self.load_pdf(file_path)
+                if documents:  # Only add if we got valid documents
+                    all_documents.extend(documents)
+                    successful_loads += 1
+                else:
+                    print(f"⚠️ No valid content extracted from {os.path.basename(file_path)}")
+            except Exception as e:
+                print(f"❌ Failed to load {os.path.basename(file_path)}: {e}")
+                continue
+        
+        print(f"📚 Successfully loaded {successful_loads}/{len(file_paths)} PDF files")
+        print(f"📄 Total valid pages: {len(all_documents)}")
+        
+        return all_documents
+    
+    def create_vectorstore(self, documents: List[Document], persist_directory: str = None) -> None:
+        """
+        Create vector store optimized for clinical documents
+        FIXED: Added proper validation and error handling for embeddings
+        
+        Args:
+            documents: List of documents to process
+            persist_directory: Optional directory to save the vector store
+        """
+        if not documents:
+            raise ValueError("No documents provided to create vector store")
+        
+        print("🔪 Splitting clinical documents into optimized chunks...")
+        splits = self.text_splitter.split_documents(documents)
+        print(f"📝 Created {len(splits)} initial document chunks")
+        
+        # FIXED: Validate and filter chunks before creating embeddings
+        print("🔍 Validating document chunks...")
+        valid_splits = []
+        
+        for i, split in enumerate(splits):
+            try:
+                # Ensure the content is a valid string
+                if hasattr(split, 'page_content'):
+                    content = str(split.page_content).strip()
+                    
+                    # Validate the chunk
+                    if self.validate_document_chunk(content):
+                        # Ensure the content is properly formatted
+                        split.page_content = content
+                        valid_splits.append(split)
+                    else:
+                        print(f"⚠️ Skipping invalid chunk {i+1}")
+                        
+            except Exception as e:
+                print(f"⚠️ Error validating chunk {i+1}: {e}")
+                continue
+        
+        if not valid_splits:
+            raise ValueError("No valid document chunks after filtering")
+        
+        print(f"✅ Validated {len(valid_splits)} chunks out of {len(splits)} total")
+        
+        print("🔍 Creating specialized medical vector store...")
+        
+        try:
+            if persist_directory:
+                self.vectorstore = Chroma.from_documents(
+                    documents=valid_splits, 
+                    embedding=self.embeddings,
+                    persist_directory=persist_directory
+                )
+                print(f"💾 Vector store saved to {persist_directory}")
+            else:
+                self.vectorstore = Chroma.from_documents(
+                    documents=valid_splits, 
+                    embedding=self.embeddings
+                )
+            
+            self.loaded_documents = documents
+            print("✅ Clinical vector store created successfully!")
+            
+        except Exception as e:
+            print(f"❌ Error creating vector store: {e}")
+            # Try with a smaller batch size
+            print("🔄 Retrying with smaller batch size...")
+            
+            # Update embeddings with smaller batch size
+            self.embeddings.encode_kwargs['batch_size'] = 1
+            
+            try:
+                if persist_directory:
+                    self.vectorstore = Chroma.from_documents(
+                        documents=valid_splits, 
+                        embedding=self.embeddings,
+                        persist_directory=persist_directory
+                    )
+                else:
+                    self.vectorstore = Chroma.from_documents(
+                        documents=valid_splits, 
+                        embedding=self.embeddings
+                    )
+                
+                self.loaded_documents = documents
+                print("✅ Clinical vector store created successfully with smaller batch size!")
+                
+            except Exception as e2:
+                print(f"❌ Failed to create vector store even with smaller batch size: {e2}")
+                raise
+    
+    def setup_rag_chain(self, search_type: str = "mmr", k: int = 6) -> None:
+        """
+        Set up RAG chain optimized for clinical Q&A
+        
+        Args:
+            search_type: "similarity", "mmr" (Maximal Marginal Relevance), or "similarity_score_threshold"
+            k: Number of documents to retrieve
+        """
+        if not self.vectorstore:
+            raise ValueError("Vector store not created. Call create_vectorstore first.")
+        
+        if search_type == "mmr":
+            # MMR reduces redundancy, good for medical content
+            self.retriever = self.vectorstore.as_retriever(
+                search_type="mmr",
+                search_kwargs={
+                    "k": k,
+                    "fetch_k": k * 2,  # Fetch more candidates for MMR
+                    "lambda_mult": 0.7  # Balance between relevance and diversity
+                }
+            )
+        elif search_type == "similarity_score_threshold":
+            # Only retrieve highly relevant chunks
+            self.retriever = self.vectorstore.as_retriever(
+                search_type="similarity_score_threshold",
+                search_kwargs={
+                    "score_threshold": 0.7,  # High threshold for medical accuracy
+                    "k": k
+                }
+            )
+        else:
+            # Standard similarity search
+            self.retriever = self.vectorstore.as_retriever(
+                search_type="similarity",
+                search_kwargs={"k": k}
+            )
+        
+        question_answer_chain = create_stuff_documents_chain(self.llm, self.prompt)
+        self.rag_chain = create_retrieval_chain(self.retriever, question_answer_chain)
+        print(f"🔗 Clinical RAG chain setup complete! (Search: {search_type}, K: {k})")
+    
+    def ask_question(self, question: str) -> Dict[str, Any]:
+        """Ask a question about the clinical documents"""
+        if not self.rag_chain:
+            raise ValueError("RAG chain not setup. Call setup_rag_chain first.")
+        
+        print(f"\n❓ Clinical Question: {question}")
+        result = self.rag_chain.invoke({"input": question})
+        return result
+    
+    def print_answer(self, result: Dict[str, Any]) -> None:
+        """Print the clinical answer with enhanced formatting"""
+        print("\n" + "="*80)
+        print("🏥 CLINICAL DOCUMENT ANALYSIS:")
+        print("="*80)
+        print(result["answer"])
+        
+        if result.get("context"):
+            print("\n" + "="*80)
+            print("📚 CLINICAL SOURCES:")
+            print("="*80)
+            for i, doc in enumerate(result["context"], 1):
+                print(f"\n📖 Source {i}:")
+                print(f"📍 Page: {doc.metadata.get('page', 0) + 1}")
+                print(f"📁 Document: {os.path.basename(doc.metadata.get('source', 'Unknown'))}")
+                print(f"📋 Content Preview: {doc.page_content[:300]}...")
+                print(f"📊 Relevance Score: {getattr(doc, 'score', 'N/A')}")
+                print("-"*70)
+    
+    def get_document_summary(self) -> str:
+        """Get a summary of loaded clinical documents"""
+        if not self.loaded_documents:
+            return "No documents loaded"
+        
+        total_pages = len(self.loaded_documents)
+        documents_info = {}
+        
+        for doc in self.loaded_documents:
+            source = os.path.basename(doc.metadata.get('source', 'Unknown'))
+            if source not in documents_info:
+                documents_info[source] = 0
+            documents_info[source] += 1
+        
+        summary = f"📚 Clinical Knowledge Base Summary:\n"
+        summary += f"Total Pages: {total_pages}\n"
+        summary += f"Documents:\n"
+        for doc_name, page_count in documents_info.items():
+            summary += f"  • {doc_name}: {page_count} pages\n"
+        
+        return summary
+
+
+def get_all_pdfs_in_folder(folder_path):
+    """
+    Get all PDF files in a folder automatically
+    """
+    folder = Path(folder_path)
+    
+    if not folder.exists():
+        print(f"❌ Folder not found: {folder_path}")
+        return []
+    
+    # Find all PDF files
+    pdf_files = list(folder.glob("*.pdf"))
+    
+    # Convert to string paths
+    pdf_paths = [str(pdf_file) for pdf_file in pdf_files]
+    
+    # Print what was found
+    print(f"📁 Scanning folder: {folder_path}")
+    print(f"📚 Found {len(pdf_paths)} PDF files:")
+    for i, pdf_file in enumerate(pdf_files, 1):
+        print(f"   {i:2d}. {pdf_file.name}")
+    
+    return pdf_paths
+
+
+def main():
+    # ===== CLINICAL CONFIGURATION =====
+    GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "REPLACE_WITH_YOUR_GROQ_API_KEY")
+    
+    # Your RAG folder path
+    RAG_FOLDER = "C:/Users/Payam/Desktop/comprehensive_medical_library"
+
+    # Automatically get all PDF files in the folder
+    PDF_FILES = get_all_pdfs_in_folder(RAG_FOLDER)
+    
+    if not PDF_FILES:
+        print("❌ No PDF files found. Please check your folder path.")
+        return
+
+    # Choose embedding model based on your content:
+    # "clinical" - for clinical notes/reports
+    # "research" - for research papers  
+    # "qa" - optimized for Q&A
+    # "general" - balanced for mixed content
+    EMBEDDING_MODEL = "general"  # Change based on your needs
+    
+    CLINICAL_QUESTIONS = [
+        # Neurological symptoms
+        "I have been having headaches and feeling confused and dizzy for the past few days. What could be wrong with me?",
+        
+        # Gastrointestinal symptoms  
+        "I have stomach pain, nausea, and ambiguity in thinking. What is the problem with me?",
+        
+        # Respiratory and systemic symptoms
+        "I have difficulty breathing, chest pain, and fatigue. What condition might I have?",
+        
+        # Cardiovascular symptoms
+        "I experience chest pain, shortness of breath, and palpitations. What could this indicate?",
+        
+        # Mixed symptoms - common presentations
+        "I have fever, body aches, and loss of appetite for 3 days. What illness could this be?",
+        
+        # Musculoskeletal complaints
+        "I have joint pain, stiffness in the morning, and swelling in my hands. What could be causing this?",
+        
+        # Skin and allergic reactions
+        "I developed a rash, itching, and facial swelling after taking medication. What should I do?",
+        
+        # Mental health and neurological
+        "I have been feeling anxious, having trouble concentrating, and experiencing memory problems. What could this be?",
+        
+        # Endocrine symptoms
+        "I have been very thirsty, urinating frequently, and losing weight despite eating normally. What might this suggest?",
+        
+        # Infectious disease symptoms
+        "I have sore throat, swollen lymph nodes, and extreme fatigue. What infection could I have?",
+        
+        # Emergency-type presentations
+        "I suddenly developed severe abdominal pain, vomiting, and fever. What serious condition could this be?",
+        
+        # Chronic symptom patterns
+        "I have been having recurring headaches, vision changes, and weakness on one side. What neurological condition could this be?",
+        
+        # Women's health
+        "I have irregular periods, weight gain, and excessive hair growth. What hormonal condition might this be?",
+        
+        # Age-related concerns
+        "I am elderly and have been falling frequently, feeling confused, and having trouble sleeping. What could be happening?",
+        
+        # Drug/medication related
+        "I started a new medication and now have dizziness, nausea, and skin rash. Could this be a side effect?"
+    ]
+    
+    # Optional: Directory to save vector store for reuse
+    PERSIST_DIRECTORY = "clinical_vectorstore"
+    # ====================================
+    
+    try:
+        # Initialize clinical system
+        print("🏥 Initializing Clinical PDF QA System...")
+        clinical_qa = ClinicalPDFQuestionAnswering(GROQ_API_KEY, EMBEDDING_MODEL)
+        
+        # Load and process clinical PDFs
+        print("📚 Loading clinical documents...")
+        documents = clinical_qa.load_multiple_pdfs(PDF_FILES)
+        
+        if not documents:
+            print("❌ No valid documents loaded. Please check your PDF files.")
+            return
+        
+        # Create clinical vector store
+        clinical_qa.create_vectorstore(documents, PERSIST_DIRECTORY)
+        
+        # Setup optimized RAG chain for clinical content
+        clinical_qa.setup_rag_chain(search_type="mmr", k=6)
+        
+        # Display knowledge base summary
+        print("\n" + clinical_qa.get_document_summary())
+        
+        # Ask clinical questions
+        for question in CLINICAL_QUESTIONS:
+            try:
+                result = clinical_qa.ask_question(question)
+                clinical_qa.print_answer(result)
+                input("\nPress Enter to continue to next question...")
+            except Exception as e:
+                print(f"❌ Error asking question '{question}': {e}")
+                continue
+                
+    except Exception as e:
+        print(f"\n❌ Error in clinical system: {e}")
+        import traceback
+        traceback.print_exc()
+
+
+if __name__ == "__main__":
+    main()

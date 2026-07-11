@@ -1,0 +1,23 @@
+# Secrets
+.env
+*.env
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Conda / virtual envs
+.conda/
+venv/
+env/
+
+# Editor / tool configs
+.vscode/
+.qodo/
+.claude/
+
+# Vector store / cache artifacts
+chroma/
+*.sqlite3

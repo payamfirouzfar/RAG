@@ -1,0 +1,33 @@
+# PDF Question-Answering System with Google Gemini - Requirements
+# Core LangChain packages
+langchain>=0.1.0
+langchain-core>=0.1.0
+langchain-community>=0.0.20
+
+# Google Gemini and Vertex AI integration
+langchain-google-vertexai>=0.0.6
+google-cloud-aiplatform>=1.42.0
+
+# Text processing and splitting
+langchain-text-splitters>=0.0.1
+
+# Vector store and embeddings
+langchain-chroma>=0.1.0
+chromadb>=0.4.22
+
+# PDF processing
+pypdf>=4.0.0
+
+# Additional dependencies for robust functionality
+numpy>=1.24.0
+pandas>=2.0.0
+requests>=2.28.0
+
+# Optional but recommended for better performance
+tiktoken>=0.5.0
+sentence-transformers>=2.2.0
+
+# Development and testing (optional)
+# pytest>=7.0.0
+# jupyter>=1.0.0
+# notebook>=6.5.0

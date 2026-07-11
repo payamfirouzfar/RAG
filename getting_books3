@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""
+Enhanced Medical PDF Downloader
+Downloads legitimate, free medical PDFs from multiple open sources
+Handles rate limiting and access restrictions properly
+"""
+
+import requests
+import os
+import json
+import time
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
+import xml.etree.ElementTree as ET
+import random
+
+class EnhancedMedicalDownloader:
+    def __init__(self, download_folder="medical_rag_folder", max_size_mb=100):
+        self.download_folder = Path.home() / "Desktop" / download_folder
+        self.max_size_bytes = max_size_mb * 1024 * 1024
+        self.current_size = 0
+        self.downloaded_files = []
+        
+        # Create download folder
+        self.download_folder.mkdir(parents=True, exist_ok=True)
+        
+        # Better headers to avoid blocking
+        self.headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+            'Accept': 'application/pdf,application/octet-stream,*/*',
+            'Accept-Language': 'en-US,en;q=0.9',
+            'Accept-Encoding': 'gzip, deflate, br',
+            'Connection': 'keep-alive',
+            'Upgrade-Insecure-Requests': '1'
+        }
+        
+        print(f"📁 Download folder: {self.download_folder}")
+        print(f"📊 Size limit: {max_size_mb}MB")
+    
+    def get_free_medical_pdfs(self):
+        """Get URLs of freely available medical PDFs from various sources"""
+        free_pdfs = [
+            # WHO Guidelines and Reports
+            {
+                "title": "WHO Guidelines for Emergency Care",
+                "url": "https://apps.who.int/iris/bitstream/handle/10665/331048/9789240003675-eng.pdf",
+                "source": "WHO"
+            },
+            {
+                "title": "WHO Clinical Management Guidelines",
+                "url": "https://apps.who.int/iris/bitstream/handle/10665/339570/WHO-2019-nCoV-Clinical-2021.1-eng.pdf",
+                "source": "WHO"
+            },
+            # CDC Guidelines
+            {
+                "title": "CDC Clinical Practice Guidelines",
+                "url": "https://www.cdc.gov/mmwr/pdf/rr/rr6501.pdf",
+                "source": "CDC"
+            },
+            # NIH Resources
+            {
+                "title": "NIH Clinical Guidelines",
+                "url": "https://www.nhlbi.nih.gov/files/docs/guidelines/asthgdln.pdf",
+                "source": "NIH"
+            },
+            # Medical Journals Open Access
+            {
+                "title": "Emergency Medicine Clinical Guidelines",
+                "url": "https://link.springer.com/content/pdf/10.1186/s13049-019-0670-8.pdf",
+                "source": "Springer"
+            },
+            {
+                "title": "Clinical Decision Making Guide",
+                "url": "https://bmcmededuc.biomedcentral.com/track/pdf/10.1186/s12909-019-1878-3.pdf",
+                "source": "BMC"
+            }
+        ]
+        
+        return free_pdfs
+    
+    def search_arxiv_medical(self, query="medical OR clinical OR healthcare", max_results=10):
+        """Search arXiv for medical/healthcare papers"""
+        print(f"🔍 Searching arXiv for medical papers...")
+        
+        base_url = "http://export.arxiv.org/api/query"
+        params = {
+            "search_query": f"all:{query}",
+            "start": 0,
+            "max_results": max_results,
+            "sortBy": "relevance",
+            "sortOrder": "descending"
+        }
+        
+        try:
+            response = requests.get(base_url, params=params, headers=self.headers)
+            if response.status_code == 200:
+                # Parse the Atom XML response
+                root = ET.fromstring(response.content)
+                
+                papers = []
+                for entry in root.findall('{http://www.w3.org/2005/Atom}entry'):
+                    title_elem = entry.find('{http://www.w3.org/2005/Atom}title')
+                    id_elem = entry.find('{http://www.w3.org/2005/Atom}id')
+                    
+                    if title_elem is not None and id_elem is not None:
+                        title = title_elem.text.strip()
+                        arxiv_id = id_elem.text.split('/')[-1]
+                        pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
+                        
+                        papers.append({
+                            "title": title[:60],  # Limit title length
+                            "url": pdf_url,
+                            "source": "arXiv",
+                            "id": arxiv_id
+                        })
+                
+                print(f"✅ Found {len(papers)} arXiv papers")
+                return papers
+            
+        except Exception as e:
+            print(f"❌ Error searching arXiv: {e}")
+        
+        return []
+    
+    def get_biomedcentral_papers(self):
+        """Get open access papers from BioMed Central"""
+        papers = [
+            {
+                "title": "Emergency Medicine Best Practices",
+                "url": "https://bmcemergmed.biomedcentral.com/track/pdf/10.1186/s12873-020-00374-4.pdf",
+                "source": "BMC Emergency Medicine"
+            },
+            {
+                "title": "Clinical Decision Support Systems",
+                "url": "https://bmcmedinformdecismak.biomedcentral.com/track/pdf/10.1186/s12911-020-01078-6.pdf",
+                "source": "BMC Medical Informatics"
+            },
+            {
+                "title": "Primary Healthcare Guidelines",
+                "url": "https://bmcprimcare.biomedcentral.com/track/pdf/10.1186/s12875-020-01157-5.pdf",
+                "source": "BMC Primary Care"
+            }
+        ]
+        return papers
+    
+    def download_pdf_with_retry(self, pdf_info, max_retries=3):
+        """Download PDF with retry logic and better error handling"""
+        title = pdf_info["title"]
+        url = pdf_info["url"]
+        source = pdf_info.get("source", "Unknown")
+        
+        # Clean filename
+        safe_title = "".join(c for c in title if c.isalnum() or c in (' ', '-', '_')).strip()
+        filename = f"{safe_title}_{source}.pdf"
+        filepath = self.download_folder / filename
+        
+        for attempt in range(max_retries):
+            try:
+                print(f"⬇️  Downloading: {title} (Attempt {attempt + 1})")
+                
+                # Add some delay to be respectful
+                time.sleep(random.uniform(1, 3))
+                
+                # Create session for better connection handling
+                session = requests.Session()
+                session.headers.update(self.headers)
+                
+                # Try to get the file
+                response = session.get(url, stream=True, timeout=30)
+                
+                if response.status_code == 200:
+                    # Check if it's actually a PDF
+                    content_type = response.headers.get('content-type', '').lower()
+                    if 'pdf' not in content_type and 'application/octet-stream' not in content_type:
+                        print(f"⚠️  Not a PDF (Content-Type: {content_type}): {title}")
+                        continue
+                    
+                    # Check file size
+                    content_length = response.headers.get('content-length')
+                    if content_length:
+                        file_size = int(content_length)
+                        if self.current_size + file_size > self.max_size_bytes:
+                            print(f"⚠️  Would exceed size limit: {title}")
+                            return False
+                    
+                    # Download the file
+                    with open(filepath, 'wb') as f:
+                        downloaded = 0
+                        for chunk in response.iter_content(chunk_size=8192):
+                            if chunk:
+                                f.write(chunk)
+                                downloaded += len(chunk)
+                                
+                                # Check size during download
+                                if self.current_size + downloaded > self.max_size_bytes:
+                                    print(f"⚠️  Size limit reached: {title}")
+                                    f.close()
+                                    filepath.unlink()
+                                    return False
+                    
+                    # Verify the downloaded file
+                    if filepath.exists() and filepath.stat().st_size > 1024:  # At least 1KB
+                        file_size = filepath.stat().st_size
+                        self.current_size += file_size
+                        self.downloaded_files.append({
+                            "file": filename,
+                            "title": title,
+                            "size_mb": file_size / (1024 * 1024),
+                            "source": source,
+                            "url": url
+                        })
+                        
+                        print(f"✅ Downloaded: {title} ({file_size/1024/1024:.2f}MB)")
+                        return True
+                    else:
+                        print(f"⚠️  Downloaded file too small: {title}")
+                        if filepath.exists():
+                            filepath.unlink()
+                
+                elif response.status_code == 403:
+                    print(f"⚠️  Access forbidden (403): {title}")
+                    break  # Don't retry 403 errors
+                    
+                elif response.status_code == 404:
+                    print(f"⚠️  File not found (404): {title}")
+                    break  # Don't retry 404 errors
+                    
+                else:
+                    print(f"⚠️  HTTP {response.status_code}: {title}")
+                    if attempt < max_retries - 1:
+                        time.sleep(2 ** attempt)  # Exponential backoff
+                
+            except requests.exceptions.Timeout:
+                print(f"⚠️  Timeout: {title}")
+                if attempt < max_retries - 1:
+                    time.sleep(2 ** attempt)
+                    
+            except Exception as e:
+                print(f"⚠️  Error downloading {title}: {e}")
+                if attempt < max_retries - 1:
+                    time.sleep(2 ** attempt)
+        
+        return False
+    
+    def download_all_sources(self):
+        """Download from all available sources"""
+        print("🏥 Enhanced Medical PDF Downloader")
+        print("📋 Downloading from multiple legitimate sources")
+        print("-" * 50)
+        
+        all_pdfs = []
+        
+        # 1. Get predefined free medical PDFs
+        print("📚 Getting WHO, CDC, NIH resources...")
+        free_pdfs = self.get_free_medical_pdfs()
+        all_pdfs.extend(free_pdfs)
+        
+        # 2. Search arXiv for medical papers
+        if self.current_size < self.max_size_bytes:
+            arxiv_papers = self.search_arxiv_medical("medical diagnosis OR clinical OR emergency medicine", 15)
+            all_pdfs.extend(arxiv_papers)
+        
+        # 3. Get BioMed Central papers
+        if self.current_size < self.max_size_bytes:
+            print("📚 Getting BioMed Central papers...")
+            bmc_papers = self.get_biomedcentral_papers()
+            all_pdfs.extend(bmc_papers)
+        
+        print(f"\n📊 Total sources found: {len(all_pdfs)}")
+        print("-" * 50)
+        
+        # Download all PDFs
+        successful = 0
+        for i, pdf_info in enumerate(all_pdfs, 1):
+            if self.current_size >= self.max_size_bytes:
+                print(f"📊 Size limit reached ({self.max_size_bytes/1024/1024:.1f}MB)")
+                break
+            
+            print(f"\n[{i}/{len(all_pdfs)}] Processing: {pdf_info['title'][:50]}...")
+            
+            if self.download_pdf_with_retry(pdf_info):
+                successful += 1
+            
+            # Progress update
+            if i % 5 == 0:
+                print(f"📊 Progress: {successful}/{i} successful, {self.current_size/1024/1024:.1f}MB downloaded")
+        
+        # Create summary
+        self.create_summary()
+        
+        print(f"\n🎉 Download Complete!")
+        print(f"✅ Successfully downloaded: {successful} PDFs")
+        print(f"📁 Total size: {self.current_size/1024/1024:.2f}MB")
+        print(f"📂 Location: {self.download_folder}")
+        
+        return successful > 0
+    
+    def create_summary(self):
+        """Create summary file"""
+        summary_file = self.download_folder / "download_summary.json"
+        
+        summary = {
+            "download_date": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "total_files": len(self.downloaded_files),
+            "total_size_mb": round(self.current_size / (1024 * 1024), 2),
+            "files": self.downloaded_files,
+            "sources": list(set([f["source"] for f in self.downloaded_files])),
+            "disclaimer": "Educational/research use only. Medical decisions require professional consultation."
+        }
+        
+        with open(summary_file, 'w') as f:
+            json.dump(summary, f, indent=2)
+        
+        # Also create a simple text list
+        list_file = self.download_folder / "file_list.txt"
+        with open(list_file, 'w') as f:
+            f.write("Downloaded Medical PDFs\n")
+            f.write("=" * 50 + "\n\n")
+            for i, file_info in enumerate(self.downloaded_files, 1):
+                f.write(f"{i}. {file_info['title']}\n")
+                f.write(f"   File: {file_info['file']}\n")
+                f.write(f"   Source: {file_info['source']}\n")
+                f.write(f"   Size: {file_info['size_mb']:.2f}MB\n\n")
+        
+        print(f"📄 Summary saved: {summary_file}")
+        print(f"📄 File list saved: {list_file}")
+
+def main():
+    print("🏥 Enhanced Medical PDF Downloader")
+    print("=" * 60)
+    print("Downloads legitimate, open-access medical content from:")
+    print("• WHO, CDC, NIH official publications")
+    print("• arXiv medical research papers")
+    print("• BioMed Central open access journals")
+    print("• Other verified open-access sources")
+    print("=" * 60)
+    
+    downloader = EnhancedMedicalDownloader(
+        download_folder="medical_rag_folder",
+        max_size_mb=100
+    )
+    
+    success = downloader.download_all_sources()
+    
+    if success:
+        print("\n✅ Downloads completed successfully!")
+        print("\n📚 Your medical knowledge base is ready!")
+    else:
+        print("\n⚠️  No files were downloaded successfully.")
+        print("This might be due to network issues or temporary server problems.")
+        print("Try running the script again later.")
+    
+    print("\n⚠️  IMPORTANT:")
+    print("• Content is for educational/research purposes only")
+    print("• Medical decisions require licensed healthcare professionals")
+    print("• Always verify information with current medical sources")
+
+if __name__ == "__main__":
+    main()
