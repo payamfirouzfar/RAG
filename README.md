@@ -1,5 +1,10 @@
 # PDF Question Answering with RAG
 
+<p align="center">
+  <img src="https://payamfirouzfar.github.io/assets/RAG.svg" alt="RAG custom 3D project illustration" width="100%" />
+</p>
+
+
 This repository is a hands-on experiment in asking questions about PDF documents. It contains two versions of the retrieval pipeline: one connects retrieved passages to a Groq-hosted language model, while the other performs lightweight local TF-IDF retrieval without downloading a large model.
 
 I used medical and ventilation documents as sample material, but the code can be pointed at other text-based PDFs.
